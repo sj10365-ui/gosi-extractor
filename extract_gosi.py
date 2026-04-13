@@ -149,33 +149,48 @@ def detect_yellow_pin(img: Image.Image, y_from: int) -> int | None:
 
 
 def _find_content_end(img: Image.Image, y_after_gosi: int, padding: int) -> int:
-    """마지막 고시 키워드 이후 경고문까지 포함하고, 그 뒤 빈 공간에서 자르기.
+    """마지막 고시 키워드 이후, 경고문까지 포함하고 면책 직전에서 자르기.
 
-    경고문 + 19세 배지는 보통 고시 키워드 이후 200~400px 범위에 있음.
-    그 뒤에 밝은 배경의 빈 줄이 연속되면 거기서 자름.
+    텍스트 유무는 행 내 RGB 표준편차(std)로 판별:
+    - 텍스트 행: std > 5 (색상 변화가 있음)
+    - 빈 행: std < 3 (거의 균일한 색)
+
+    경고문 끝 이후 빈 행이 30줄 이상 연속되면 섹션 경계로 판단.
     """
-    arr = np.array(img.convert("RGB"))
+    arr = np.array(img.convert("RGB")).astype(np.float32)
     h = arr.shape[0]
 
-    # 고시 키워드 이후 최대 500px 범위에서 탐색
-    search_end = min(h, y_after_gosi + 500)
+    search_end = min(h, y_after_gosi + 700)
+    if y_after_gosi >= h:
+        return min(h, y_after_gosi + padding)
 
-    # 각 행의 밝기 (평균)
-    row_brightness = arr[y_after_gosi:search_end].mean(axis=(1, 2))
+    region = arr[y_after_gosi:search_end]
+    # 각 행의 RGB 편차 (텍스트가 있으면 편차가 큼)
+    row_std = region.std(axis=1).mean(axis=1)
 
-    # 밝은 빈 줄 (밝기 > 240) 이 연속 20줄 이상 → 섹션 경계
+    # 컨텐츠 행(std > 5)이 나온 뒤, 빈 행(std < 3)이 30줄 이상 연속 → 경계
+    found_content = False
     consecutive_blank = 0
-    for i, brightness in enumerate(row_brightness):
-        if brightness > 235:
-            consecutive_blank += 1
-            if consecutive_blank >= 20:
-                # 빈 줄 시작 지점에서 자름
-                return y_after_gosi + i - consecutive_blank
-        else:
-            consecutive_blank = 0
 
-    # 빈 줄 못 찾으면 기본 패딩
-    return y_after_gosi + padding
+    for i, std in enumerate(row_std):
+        if std > 5:
+            found_content = True
+            consecutive_blank = 0
+        elif found_content and std < 3:
+            consecutive_blank += 1
+            if consecutive_blank >= 30:
+                return y_after_gosi + i - consecutive_blank + 5
+        else:
+            if std >= 3:
+                consecutive_blank = 0
+
+    # 빈 줄 패턴 못 찾으면 마지막 컨텐츠 행 기준
+    last_content_y = 0
+    for i, std in enumerate(row_std):
+        if std > 5:
+            last_content_y = i
+
+    return min(h, y_after_gosi + last_content_y + padding)
 
 
 def find_gosi_region(
@@ -194,27 +209,11 @@ def find_gosi_region(
     # 고시정보 시작: 대괄호 키워드가 처음 나타나는 위치
     y_start = gosi_strips[0]["y"]
 
-    # 고시정보 끝 결정 (우선순위):
-    # 1) 노란 핀 아이콘 감지 → 핀 직전에서 자름
-    # 2) END 키워드 감지 → 키워드 직전에서 자름
-    # 3) 둘 다 없으면 마지막 고시 키워드 위치 사용
-
-    # 경고문 이후 영역에서 노란 핀 탐색
+    # 고시정보 끝 결정:
+    # 마지막 고시 키워드 이후 경고문까지 포함하고,
+    # 경고문 뒤 빈 줄(밝은 여백)이 나타나는 지점에서 자름.
     last_gosi_y = gosi_strips[-1]["y_end"]
-    pin_y = detect_yellow_pin(img, last_gosi_y)
-
-    end_strips = [r for r in scan_results if r["end_hits"] and r["y"] > y_start]
-
-    if pin_y is not None:
-        # 노란 핀 직전에서 넉넉히 자름
-        y_end = pin_y - padding * 2
-    elif end_strips:
-        # END 키워드(예약픽업 등) 위의 핀/여백까지 충분히 잘라냄
-        y_end = end_strips[0]["y"] - padding * 4
-    else:
-        # 마지막 고시 키워드 이후, 경고문 포함 영역에서
-        # 배경색 빈 줄이 넓게(>30px) 나타나는 지점을 끝으로 설정
-        y_end = _find_content_end(img, gosi_strips[-1]["y_end"], padding)
+    y_end = _find_content_end(img, last_gosi_y, padding)
 
     # 시작점 패딩
     y_start = max(0, y_start - padding)
