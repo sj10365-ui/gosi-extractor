@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: gosi-extractor
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    dockerfilePath: ./Dockerfile
